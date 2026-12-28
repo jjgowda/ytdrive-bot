@@ -18,10 +18,17 @@ import time
 import re
 import threading
 import subprocess
+import json
+import secrets
+import sqlite3
 from pathlib import Path
+from urllib.parse import parse_qs, urlsplit
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from contextlib import closing
+from pyrogram.enums import ParseMode
+
 
 from pyrogram import Client, filters
-from google.auth.transport.requests import Request
 from google.oauth2.credentials import Credentials
 from google_auth_oauthlib.flow import Flow
 from googleapiclient.discovery import build
@@ -32,7 +39,7 @@ import yt_dlp
 # Auto-load .env for local development
 if Path(".env").exists():
     from dotenv import load_dotenv
-    load_dotenv(override=True)
+    load_dotenv(override=False)
 
 def env(name: str, default: str | None = None):
     """Get environment variable and strip whitespace."""
@@ -44,19 +51,20 @@ APP_ID = int(env("APP_ID", "0"))
 API_HASH = env("API_HASH", "")
 BOT_TOKEN = env("BOT_TOKEN", "")
 
-# Google OAuth credentials
-GOOGLE_CLIENT_ID = env("GOOGLE_CLIENT_ID", "")
-GOOGLE_CLIENT_SECRET = env("GOOGLE_CLIENT_SECRET", "")
-OAUTH_TOKEN = env("OAUTH_TOKEN", "")
-OAUTH_REFRESH_TOKEN = env("OAUTH_REFRESH_TOKEN", "")
-DRIVE_FOLDER_ID = env("DRIVE_FOLDER_ID") or None
-
-# OAuth settings
-SCOPES = ['https://www.googleapis.com/auth/drive.file']
+OWNER_ID = int(env("OWNER_ID", "0"))
+DOMAIN = env("RAILWAY_PUBLIC_DOMAIN", "")
+REDIRECT = f"https://{DOMAIN}/oauth2/callback"
+DATA = Path(env("DATA_DIR") or env("RAILWAY_VOLUME_MOUNT_PATH") or "./data")
+client = json.loads(env("GOOGLE_CLIENT_JSON") or "{}").get("web", {})
+GOOGLE_CLIENT_ID = client.get("client_id") or env("GOOGLE_CLIENT_ID")
+GOOGLE_CLIENT_SECRET = client.get("client_secret") or env("GOOGLE_CLIENT_SECRET")
+SCOPES = ["https://www.googleapis.com/auth/drive"]
+TOKEN_URI = "https://oauth2.googleapis.com/token"
 
 # Validate required credentials
 missing = [k for k, v in {
-    "APP_ID": APP_ID, 
+    "APP_ID": APP_ID,
+    "OWNER_ID": OWNER_ID,
     "API_HASH": API_HASH, 
     "BOT_TOKEN": BOT_TOKEN,
     "GOOGLE_CLIENT_ID": GOOGLE_CLIENT_ID,
@@ -86,72 +94,118 @@ def ensure_ffmpeg():
             return False
 
 # ─────────────────────── Google Drive OAuth Setup ────────────────────────
-def get_drive_service():
-    """Initialize Google Drive service using OAuth credentials from env vars."""
-    
-    if not OAUTH_TOKEN or not OAUTH_REFRESH_TOKEN:
-        print("\n" + "="*60)
-        print("🔐 OAUTH SETUP REQUIRED")
-        print("="*60)
-        print("Use Google OAuth Playground to get tokens:")
-        print("1. Go to: https://developers.google.com/oauthplayground/")
-        print("2. Click gear icon → Use your own OAuth credentials")
-        print(f"3. Client ID: {GOOGLE_CLIENT_ID}")
-        print("4. Client Secret: [your secret]")
-        print("5. Select Drive API v3 scope")
-        print("6. Authorize and exchange for tokens")
-        print("7. Set OAUTH_TOKEN and OAUTH_REFRESH_TOKEN in Railway")
-        print("="*60)
-        
-        raise RuntimeError("OAuth tokens missing - use OAuth Playground")
-    
-    # Create credentials from environment variables
-    creds = Credentials(
-        token=OAUTH_TOKEN,
-        refresh_token=OAUTH_REFRESH_TOKEN,
-        token_uri="https://oauth2.googleapis.com/token",
-        client_id=GOOGLE_CLIENT_ID,
-        client_secret=GOOGLE_CLIENT_SECRET,
-        scopes=SCOPES
-    )
-    
-    # Refresh token if expired
-    if creds.expired and creds.refresh_token:
-        print("[oauth] Refreshing expired token...")
-        try:
-            creds.refresh(Request())
-            print("[oauth] Token refreshed successfully")
-        except Exception as e:
-            print(f"[oauth] Token refresh failed: {e}")
-            raise RuntimeError("Token refresh failed - get new tokens from OAuth Playground")
-    
-    return build('drive', 'v3', credentials=creds, cache_discovery=False)
+def database():
+    db = sqlite3.connect(DATA / "accounts.db")
+    db.row_factory = sqlite3.Row
+    return db
 
-# Initialize Drive service
-try:
-    drive = get_drive_service()
-    print("[init] Google Drive OAuth service created")
-except Exception as e:
-    print(f"[ERROR] Failed to initialize Google Drive: {e}")
-    exit(1)
+
+def init_db():
+    DATA.mkdir(mode=0o700, parents=True, exist_ok=True)
+    with closing(database()) as db:
+        db.execute("""CREATE TABLE IF NOT EXISTS accounts(
+            owner INTEGER, email TEXT, refresh TEXT, folder TEXT DEFAULT 'root',
+            label TEXT DEFAULT 'My Drive', active INTEGER DEFAULT 0,
+            PRIMARY KEY(owner,email))""")
+
+
+def accounts():
+    with closing(database()) as db:
+        return db.execute("SELECT * FROM accounts WHERE owner=? ORDER BY active DESC,email",
+                          (OWNER_ID,)).fetchall()
+
+
+def select_account(email, refresh=None):
+    with closing(database()) as db, db:
+        if refresh:
+            db.execute("""INSERT INTO accounts(owner,email,refresh) VALUES (?,?,?)
+                ON CONFLICT(owner,email) DO UPDATE SET refresh=excluded.refresh""",
+                       (OWNER_ID, email, refresh))
+        db.execute("UPDATE accounts SET active=(email=?) WHERE owner=?", (email, OWNER_ID))
+
+
+def service(creds):
+    return build("drive", "v3", credentials=creds, cache_discovery=False)
+
+
+def account_drive(account):
+    return service(Credentials(None, refresh_token=account["refresh"], token_uri=TOKEN_URI,
+                               client_id=GOOGLE_CLIENT_ID, client_secret=GOOGLE_CLIENT_SECRET))
+
+
+# One short-lived authorization per owner. Require proof in the private chat
+# before saving credentials, even if someone forwards the sign-in URL.
+auth_lock = threading.Lock()
+pending = {}
+
+
+def login_url():
+    flow = Flow.from_client_config({"web": {
+        "client_id": GOOGLE_CLIENT_ID, "client_secret": GOOGLE_CLIENT_SECRET,
+        "auth_uri": "https://accounts.google.com/o/oauth2/v2/auth",
+        "token_uri": TOKEN_URI, "redirect_uris": [REDIRECT]
+    }}, scopes=SCOPES, redirect_uri=REDIRECT, code_verifier=secrets.token_urlsafe(64))
+    url, state = flow.authorization_url(access_type="offline", prompt="select_account consent")
+    with auth_lock:
+        pending.clear()
+        pending.update(flow=flow, state=state, expires=time.monotonic()+600)
+    return url
+
+
+def finish_login(state, code):
+    with auth_lock:
+        if not state or state != pending.get("state") or time.monotonic() >= pending["expires"]:
+            return None
+        flow = pending.pop("flow", None)
+    if not flow:
+        return None
+    flow.fetch_token(code=code, timeout=20)
+    creds = flow.credentials
+    if not creds.refresh_token:
+        return None
+    email = service(creds).about().get(fields="user(emailAddress)").execute()["user"]["emailAddress"]
+    pin = secrets.token_hex(6)
+    with auth_lock:
+        if pending.get("state") != state:
+            return None
+        pending.update(pin=pin, email=email, refresh=creds.refresh_token)
+    return pin
 
 # ─────────────────────── Telegram Client ────────────────────────────────
 bot = Client(
     "gdrive-uploader-session",
     api_id=APP_ID,
     api_hash=API_HASH,
-    bot_token=BOT_TOKEN
+    bot_token=BOT_TOKEN,
+    in_memory=True,
+    workers=16,
+    max_concurrent_transmissions=16
 )
+
+# Bot-only mode: no user login/session required
+
+# ───────────────────────── Active Downloads Tracking & Cancellation ──────
+from pyrogram.types import InlineKeyboardMarkup, InlineKeyboardButton
+
+active_downloads = {}  # chat_id -> asyncio.Task
+
+cancel_markup = InlineKeyboardMarkup([
+    [InlineKeyboardButton("❌ Cancel Download", callback_data="cancel_download")]
+])
 
 # ───────────────────── Enhanced Progress Tracking ──────────────────────
 class ProgressTracker:
-    def __init__(self, progress_msg, file_name, total_size=None):
+    def __init__(self, progress_msg, file_name, total_size=None, client_name=None):
         self.progress_msg = progress_msg
         self.file_name = file_name
         self.total_size = total_size
         self.uploaded_size = 0
         self.start_time = time.time()
         self.last_update = 0
+        self.client_name = client_name
+        
+        # For rolling speed tracking
+        self.rolling_updates = []
         
         # For YouTube download progress (thread-safe)
         self.download_progress = {
@@ -159,9 +213,26 @@ class ProgressTracker:
             'total': 0,
             'speed': None,
             'quality': None,
+            'eta': None,
             'last_update': 0
         }
         self.progress_lock = threading.Lock()
+
+    def get_rolling_speed(self, current_time, current_bytes):
+        """Calculate speed using a rolling window of 3 seconds."""
+        self.rolling_updates.append((current_time, current_bytes))
+        
+        # Keep only updates from the last 3 seconds
+        threshold = current_time - 3.0
+        self.rolling_updates = [upd for upd in self.rolling_updates if upd[0] >= threshold]
+        
+        if len(self.rolling_updates) >= 2:
+            first_time, first_bytes = self.rolling_updates[0]
+            last_time, last_bytes = self.rolling_updates[-1]
+            time_diff = last_time - first_time
+            if time_diff > 0:
+                return (last_bytes - first_bytes) / time_diff
+        return 0
         
     def format_size(self, size_bytes):
         """Convert bytes to human readable format."""
@@ -178,7 +249,7 @@ class ProgressTracker:
         """Convert bytes per second to human readable format."""
         return self.format_size(speed_bps) + "/s"
     
-    def update_download_sync(self, downloaded_bytes, total_bytes=None, speed=None, quality=None):
+    def update_download_sync(self, downloaded_bytes, total_bytes=None, speed=None, quality=None, eta=None):
         """Thread-safe update of download progress."""
         with self.progress_lock:
             self.download_progress['downloaded'] = downloaded_bytes
@@ -188,6 +259,8 @@ class ProgressTracker:
                 self.download_progress['speed'] = speed
             if quality:
                 self.download_progress['quality'] = quality
+            if eta is not None:
+                self.download_progress['eta'] = eta
     
     async def check_and_update_download(self):
         """Check for download progress updates and update message if needed."""
@@ -201,6 +274,7 @@ class ProgressTracker:
             total = self.download_progress['total']
             speed = self.download_progress['speed']
             quality = self.download_progress['quality']
+            eta = self.download_progress['eta']
         
         if downloaded == 0:
             return
@@ -216,12 +290,18 @@ class ProgressTracker:
             speed_text = self.format_speed(speed) if speed else "calculating..."
             quality_text = f" | **Quality:** {quality}" if quality else ""
             
+            if eta:
+                eta_text = f"{int(eta // 60)}m {int(eta % 60)}s"
+            else:
+                eta_text = "calculating..."
+                
             progress_text = (
                 f"⬇️ **Downloading from YouTube...**\n\n"
                 f"🎬 **Video:** `{self.file_name}`\n"
                 f"📊 **Progress:** {progress_percent:.1f}% `{bar}`\n"
                 f"📈 **Speed:** {speed_text}{quality_text}\n"
-                f"📦 **Size:** {self.format_size(downloaded)} / {self.format_size(total)}"
+                f"📦 **Size:** {self.format_size(downloaded)} / {self.format_size(total)}\n"
+                f"⏱ **ETA:** {eta_text}"
             )
         else:
             speed_text = self.format_speed(speed) if speed else "calculating..."
@@ -234,7 +314,7 @@ class ProgressTracker:
             )
         
         try:
-            await self.progress_msg.edit_text(progress_text)
+            await self.progress_msg.edit_text(progress_text, reply_markup=cancel_markup)
         except Exception:
             pass
     
@@ -251,20 +331,16 @@ class ProgressTracker:
         self.last_update = current_time
         
         progress_percent = (uploaded_bytes / self.total_size) * 100
-        elapsed_time = current_time - self.start_time
         
-        if elapsed_time > 0:
-            speed_bps = uploaded_bytes / elapsed_time
-            speed_text = self.format_speed(speed_bps)
-            
-            if speed_bps > 0:
-                remaining_bytes = self.total_size - uploaded_bytes
-                eta_seconds = remaining_bytes / speed_bps
-                eta_text = f"{int(eta_seconds // 60)}m {int(eta_seconds % 60)}s"
-            else:
-                eta_text = "calculating..."
+        # Compute rolling speed
+        speed_bps = self.get_rolling_speed(current_time, uploaded_bytes)
+        speed_text = self.format_speed(speed_bps) if speed_bps else "calculating..."
+        
+        if speed_bps > 0:
+            remaining_bytes = self.total_size - uploaded_bytes
+            eta_seconds = remaining_bytes / speed_bps
+            eta_text = f"{int(eta_seconds // 60)}m {int(eta_seconds % 60)}s"
         else:
-            speed_text = "calculating..."
             eta_text = "calculating..."
         
         bar_length = 10
@@ -281,7 +357,65 @@ class ProgressTracker:
         )
         
         try:
-            await self.progress_msg.edit_text(progress_text)
+            await self.progress_msg.edit_text(progress_text, reply_markup=cancel_markup)
+        except Exception:
+            pass
+
+    async def update_telegram_download(self, downloaded_bytes, total_bytes):
+        """Update progress while Telegram media is downloading to the server."""
+        current_time = time.time()
+
+        if current_time - self.last_update < 2:
+            return
+
+        self.last_update = current_time
+        self.total_size = total_bytes or self.total_size
+
+        if self.total_size:
+            progress_percent = (downloaded_bytes / self.total_size) * 100
+            bar_length = 10
+            filled_length = int(bar_length * progress_percent / 100)
+            bar = "█" * filled_length + "░" * (bar_length - filled_length)
+            size_text = f"{self.format_size(downloaded_bytes)} / {self.format_size(self.total_size)}"
+        else:
+            progress_percent = None
+            bar = ""
+            size_text = self.format_size(downloaded_bytes)
+
+        # Compute rolling speed
+        speed_bps = self.get_rolling_speed(current_time, downloaded_bytes)
+        speed_text = self.format_speed(speed_bps) if speed_bps else "calculating..."
+
+        if speed_bps > 0 and self.total_size:
+            remaining_bytes = self.total_size - downloaded_bytes
+            eta_seconds = remaining_bytes / speed_bps
+            eta_text = f"{int(eta_seconds // 60)}m {int(eta_seconds % 60)}s"
+        else:
+            eta_text = "calculating..."
+
+        client_line = f"⚡️ **Client:** `{self.client_name}`\n" if self.client_name else ""
+
+        if progress_percent is not None:
+            progress_text = (
+                f"⬇️ **Downloading file...**\n\n"
+                f"📁 **File:** `{self.file_name}`\n"
+                f"{client_line}"
+                f"📊 **Progress:** {progress_percent:.1f}% `{bar}`\n"
+                f"📈 **Speed:** {speed_text}\n"
+                f"📦 **Size:** {size_text}\n"
+                f"⏱ **ETA:** {eta_text}"
+            )
+        else:
+            progress_text = (
+                f"⬇️ **Downloading file...**\n\n"
+                f"📁 **File:** `{self.file_name}`\n"
+                f"{client_line}"
+                f"📈 **Speed:** {speed_text}\n"
+                f"📦 **Downloaded:** {size_text}"
+            )
+
+        try:
+            await self.progress_msg.edit_text(progress_text, reply_markup=cancel_markup)
         except Exception:
             pass
 
@@ -297,12 +431,13 @@ class YouTubeDownloader:
             downloaded = d.get('downloaded_bytes', 0)
             total = d.get('total_bytes') or d.get('total_bytes_estimate')
             speed = d.get('speed')
+            eta = d.get('eta')
             
             # Extract quality info if available
             filename = d.get('filename', '')
             quality = self._extract_quality_from_filename(filename)
             
-            self.progress_tracker.update_download_sync(downloaded, total, speed, quality)
+            self.progress_tracker.update_download_sync(downloaded, total, speed, quality, eta)
     
     def _extract_quality_from_filename(self, filename):
         """Extract quality info from filename."""
@@ -379,6 +514,7 @@ class YouTubeDownloader:
             'writesubtitles': False,
             'writeautomaticsub': False,
             'merge_output_format': 'mp4',  # Ensure MP4 output
+            'concurrent_fragment_downloads': 5, # Download fragments in parallel for speed
         }
         
         # Start progress monitoring
@@ -420,26 +556,26 @@ class YouTubeDownloader:
             pass
 
 # ───────────────────── Helper: Upload to Drive ──────────────────────────
-async def upload_to_drive_with_progress(local_path: str, remote_name: str, progress_tracker) -> str:
+async def upload_to_drive_with_progress(local_path, remote_name, progress_tracker, account):
     """Upload a local file to Google Drive with progress tracking."""
+    drive = await asyncio.to_thread(account_drive, account)
     mime_type = mimetypes.guess_type(remote_name)[0] or "application/octet-stream"
     
     file_size = os.path.getsize(local_path)
     progress_tracker.total_size = file_size
     progress_tracker.start_time = time.time()
     
-    media = MediaFileUpload(local_path, mimetype=mime_type, resumable=True)
+    media = MediaFileUpload(local_path, mimetype=mime_type, chunksize=5 * 1024 * 1024, resumable=True)
     
-    body = {"name": remote_name}
-    if DRIVE_FOLDER_ID:
-        body["parents"] = [DRIVE_FOLDER_ID]
+    body = {"name": remote_name, "parents": [account["folder"]]}
     
+    response = None
     try:
         request = drive.files().create(body=body, media_body=media, fields="id, webViewLink")
         
-        response = None
         while response is None:
-            status, response = request.next_chunk()
+            # Run blocking next_chunk in background executor thread
+            status, response = await asyncio.to_thread(request.next_chunk)
             
             if status:
                 uploaded_bytes = int(status.resumable_progress)
@@ -486,31 +622,165 @@ def parse_quality_command(text):
     
     return None, None
 
-# ───────────────────── Telegram Handlers ────────────────────────────────
-@bot.on_message(filters.command("start"))
-async def cmd_start(_, message):
-    await message.reply_text(
-        "👋 **Welcome to Advanced YouTube Downloader + Drive Uploader!**\n\n"
-        "🎯 **Multi-Quality YouTube Downloads:**\n"
-        "• **Auto Quality:** Send any YouTube URL\n"
-        "• **1080p:** `/yt 1080p <URL>`\n"
-        "• **720p:** `/yt 720p <URL>`\n"
-        "• **Audio Only:** `/ytaudio <URL>`\n\n"
-        "📁 **Direct File Upload:** Send any file\n\n"
-        "✨ **Features:**\n"
-        "• **Smart Quality Detection** - Automatically selects best available\n"
-        "• **1080p Support** - Full HD downloads with FFmpeg\n"
-        "• **Real-time Progress** - Speed, ETA, quality indicators\n"
-        "• **Multiple Formats** - MP4, Audio, any resolution\n\n"
-        "🚀 **Examples:**\n"
-        "`https://youtube.com/watch?v=xyz123` - Auto quality\n"
-        "`/yt 1080p https://youtu.be/abc456` - Force 1080p\n"
-        "`/ytaudio https://youtu.be/def789` - Audio only"
-    )
+async def telegram_download_progress(current, total, progress_tracker):
+    await progress_tracker.update_telegram_download(current, total)
 
-@bot.on_message(filters.text & ~filters.command(["start"]))
+# ───────────────────── Telegram Handlers ────────────────────────────────
+private = filters.private & filters.user(OWNER_ID)
+owner_callback = filters.user(OWNER_ID) & filters.create(
+    lambda _, client, query: bool(query.message and query.message.chat.id == OWNER_ID))
+menus = {}
+
+
+async def destination(message):
+    rows = accounts()
+    if rows and rows[0]["active"]:
+        return rows[0]
+    await message.reply_text("Connect a Google account first with /login.")
+
+
+@bot.on_message(private & filters.command(["start", "help", "vps"]))
+async def cmd_start(_, message):
+    rows = accounts()
+    target = f"{rows[0]['email']} / {rows[0]['label']}" if rows and rows[0]["active"] else "Not connected"
+    await message.reply_text(
+        f"Upload to: {target}\n\n/login - Add a Google account\n/accounts - Switch accounts"
+        "\n/folder - Choose a destination\n/logout - Remove current account from this bot"
+        "\n\nSend a file or YouTube link to upload.",
+        parse_mode=ParseMode.DISABLED)
+
+
+@bot.on_message(private & filters.command("login"))
+async def cmd_login(_, message):
+    if not DOMAIN:
+        return await message.reply_text("Generate a public domain in Railway and redeploy.")
+    await message.reply_text("Open Google in your browser. After approval, send the displayed /confirm command here within 10 minutes.",
+        reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("Sign in with Google", url=login_url())]]))
+
+
+@bot.on_message(private & filters.command("confirm"))
+async def cmd_confirm(_, message):
+    with auth_lock:
+        valid = (len(message.command) == 2 and pending.get("pin") == message.command[1]
+                 and time.monotonic() < pending["expires"])
+        if valid:
+            select_account(pending["email"], pending["refresh"])
+            pending.clear()
+    if not valid:
+        return await message.reply_text("Invalid or expired confirmation. Try /login again.")
+    await cmd_start(_, message)
+
+
+@bot.on_message(private & filters.command("logout"))
+async def cmd_logout(_, message):
+    with closing(database()) as db, db:
+        db.execute("DELETE FROM accounts WHERE owner=? AND active=1", (OWNER_ID,))
+    menus.clear()
+    await message.reply_text("Disconnected locally. Use /accounts or /login.")
+
+
+# Short opaque keys keep long Drive IDs and pagination tokens out of Telegram callbacks.
+def button(label, *action):
+    key = "drive:" + secrets.token_hex(8)
+    menus[key] = action
+    return InlineKeyboardButton(label, callback_data=key)
+
+
+@bot.on_message(private & filters.command("accounts"))
+async def cmd_accounts(_, message):
+    rows = accounts()
+    if not rows:
+        return await message.reply_text("Use /login to add an account.")
+    menus.clear()
+    buttons = [[button(("* " if r["active"] else "") + r["email"], "account", r["email"])] for r in rows]
+    await message.reply_text("Select account (* current)", reply_markup=InlineKeyboardMarkup(buttons))
+
+
+def children(account, parent, token):
+    return account_drive(account).files().list(
+        q=f"'{parent}' in parents and trashed=false and mimeType='application/vnd.google-apps.folder'",
+        orderBy="name_natural", pageSize=8, pageToken=token,
+        fields="nextPageToken,files(id,name,capabilities(canAddChildren))").execute()
+
+
+async def browse(send, account, path, pages=(None,)):
+    parent, label, writable = path[-1]
+    try:
+        result = await asyncio.to_thread(children, account, parent, pages[-1])
+    except Exception as exc:
+        print("Folder lookup failed:", type(exc).__name__)
+        return await send("Cannot list folders. Check Drive API access and try /login again.")
+    menus.clear()
+    email = account["email"]
+    rows = []
+    if writable:
+        rows.append([button("Use this folder", "save", email, parent, label)])
+    for item in result.get("files", []):
+        folder = (item["id"], item["name"], item["capabilities"]["canAddChildren"])
+        rows.append([button("> " + item["name"][:55], "open", email, path + (folder,), (None,))])
+    nav = []
+    if len(path) > 1:
+        nav.append(button("Up", "open", email, path[:-1], (None,)))
+    if len(pages) > 1:
+        nav.append(button("Previous", "open", email, path, pages[:-1]))
+    if result.get("nextPageToken"):
+        nav.append(button("Next", "open", email, path, pages + (result["nextPageToken"],)))
+    if nav:
+        rows.append(nav)
+    await send(email + "\n" + " / ".join(p[1] for p in path)[-1500:],
+               parse_mode=ParseMode.DISABLED, reply_markup=InlineKeyboardMarkup(rows))
+
+
+@bot.on_message(private & filters.command(["folder", "folders"]))
+async def cmd_folder(_, message):
+    account = await destination(message)
+    if account:
+        await browse(message.reply_text, account, (("root", "My Drive", True),))
+
+
+@bot.on_callback_query(owner_callback & filters.regex("^drive:"))
+async def drive_action(_, query):
+    action = menus.get(query.data)
+    if not action:
+        return await query.answer("Menu expired. Reopen /accounts or /folder.", show_alert=True)
+    kind, email, *args = action
+    rows = accounts()
+    if kind != "account" and not (rows and rows[0]["active"] and rows[0]["email"] == email):
+        return await query.answer("Account changed. Reopen /folder.", show_alert=True)
+    menus.clear()
+    await query.answer()
+    if kind == "open":
+        return await browse(query.message.edit_text, rows[0], *args)
+    if kind == "account":
+        select_account(email)
+    else:
+        with closing(database()) as db, db:
+            db.execute("UPDATE accounts SET folder=?,label=? WHERE owner=? AND email=?",
+                       (*args, OWNER_ID, email))
+    row = accounts()[0]
+    await query.message.edit_text(f"Upload to: {row['email']} / {row['label']}\n/folder to change folder.",
+                                  parse_mode=ParseMode.DISABLED)
+
+
+@bot.on_callback_query(owner_callback & filters.regex("^cancel_download$"))
+async def cb_cancel_download(client, callback_query):
+    chat_id = callback_query.message.chat.id
+    task = active_downloads.get(chat_id)
+    if task and not task.done():
+        task.cancel()
+        await callback_query.answer("⚠️ Download cancelled!", show_alert=True)
+        try:
+            await callback_query.message.edit_text("❌ **Download cancelled by user.**")
+        except Exception:
+            pass
+    else:
+        await callback_query.answer("No active download found to cancel.", show_alert=True)
+
+@bot.on_message(private & filters.text)
 async def handle_youtube_url(client, message):
-    """Handle YouTube URLs and quality commands."""
+    account = await destination(message)
+    if not account:
+        return
     text = message.text.strip()
     
     # Parse quality commands
@@ -530,10 +800,16 @@ async def handle_youtube_url(client, message):
             "**Supported qualities:** best, 1080p, 720p, 480p, 360p"
         )
         return
+
+    chat_id = message.chat.id
+    if chat_id in active_downloads:
+        await message.reply_text("⚠️ **An active download is already running in this chat.** Please cancel it first or wait for it to finish!")
+        return
+
+    # Show initial progress with Cancel button
+    progress_msg = await message.reply_text("🔍 **Analyzing video...**", reply_markup=cancel_markup)
     
-    # Show initial progress
-    progress_msg = await message.reply_text("🔍 **Analyzing video...**")
-    
+    active_downloads[chat_id] = asyncio.current_task()
     try:
         with tempfile.TemporaryDirectory() as temp_dir:
             # Create downloader with quality preference
@@ -554,7 +830,8 @@ async def handle_youtube_url(client, message):
                 f"⏱ **Duration:** {duration_min}m {duration_sec}s\n"
                 f"📺 **Available Qualities:** {available_qualities}\n"
                 f"🎯 **Downloading:** {quality.upper()}\n\n"
-                f"⬇️ **Starting download...**"
+                f"⬇️ **Starting download...**",
+                reply_markup=cancel_markup
             )
             
             # Download video
@@ -567,10 +844,10 @@ async def handle_youtube_url(client, message):
             video_filename = os.path.basename(video_path)
             progress_tracker.file_name = video_filename
             
-            await progress_msg.edit_text("⬆️ **Preparing Google Drive upload...**")
+            await progress_msg.edit_text("⬆️ **Preparing Google Drive upload...**", reply_markup=cancel_markup)
             
             # Upload to Google Drive
-            drive_link = await upload_to_drive_with_progress(video_path, video_filename, progress_tracker)
+            drive_link = await upload_to_drive_with_progress(video_path, video_filename, progress_tracker, account)
 
         # Success message
         await progress_msg.edit_text(
@@ -582,18 +859,221 @@ async def handle_youtube_url(client, message):
             f"🎉 **Ready for next download!**"
         )
 
+    except asyncio.CancelledError:
+        print(f"[cancel] YouTube download in chat {chat_id} cancelled.")
+        try:
+            await progress_msg.edit_text("❌ **Download cancelled by user.**")
+        except Exception:
+            pass
+        raise
     except Exception as e:
         error_msg = f"❌ **Download failed:** {str(e)}"
         await progress_msg.edit_text(error_msg)
         print(f"[ERROR] YouTube download failed: {e}")
+    finally:
+        active_downloads.pop(chat_id, None)
 
-@bot.on_message(filters.document | filters.audio | filters.video | filters.photo)
+import math
+
+async def parallel_download_media(client, message_media, file_path, progress_callback=None, progress_args=()):
+    """
+    Bot-only parallel MTProto downloader.
+    Uses independent media sessions and direct offset writes.
+    """
+    from pyrogram.file_id import FileId, FileType
+    from pyrogram import raw
+    from pyrogram.session import Session, Auth
+
+    file_size = int(getattr(message_media, "file_size", 0) or 0)
+
+    # Small files do not benefit from session setup overhead.
+    if file_size == 0 or file_size < 8 * 1024 * 1024:
+        return await client.download_media(
+            message_media,
+            file_name=file_path,
+            progress=progress_callback,
+            progress_args=progress_args
+        )
+
+    file_id_obj = FileId.decode(message_media.file_id)
+    file_type = file_id_obj.file_type
+
+    if file_type == FileType.CHAT_PHOTO:
+        if file_id_obj.chat_id > 0:
+            peer = raw.types.InputPeerUser(
+                user_id=file_id_obj.chat_id,
+                access_hash=file_id_obj.chat_access_hash
+            )
+        else:
+            from pyrogram.utils import get_channel_id
+            peer = raw.types.InputPeerChannel(
+                channel_id=get_channel_id(file_id_obj.chat_id),
+                access_hash=file_id_obj.chat_access_hash
+            )
+        location = raw.types.InputPeerPhotoFileLocation(
+            peer=peer, photo_id=file_id_obj.media_id, big=True
+        )
+    elif file_type == FileType.PHOTO:
+        location = raw.types.InputPhotoFileLocation(
+            id=file_id_obj.media_id,
+            access_hash=file_id_obj.access_hash,
+            file_reference=file_id_obj.file_reference,
+            thumb_size=file_id_obj.thumbnail_size
+        )
+    else:
+        location = raw.types.InputDocumentFileLocation(
+            id=file_id_obj.media_id,
+            access_hash=file_id_obj.access_hash,
+            file_reference=file_id_obj.file_reference,
+            thumb_size=file_id_obj.thumbnail_size
+        )
+
+    # Conservative defaults: enough parallelism to improve throughput without
+    # creating dozens of tiny requests or unstable session contention.
+    CHUNK_SIZE = 512 * 1024
+    NUM_SESSIONS = 4
+    WORKERS_PER_SESSION = 2
+    TOTAL_WORKERS = NUM_SESSIONS * WORKERS_PER_SESSION
+
+    total_chunks = math.ceil(file_size / CHUNK_SIZE)
+    temp_file_path = file_path + ".part"
+    os.makedirs(os.path.dirname(file_path) or ".", exist_ok=True)
+
+    fd = os.open(temp_file_path, os.O_RDWR | os.O_CREAT | os.O_TRUNC, 0o644)
+    os.ftruncate(fd, file_size)
+
+    dc_id = file_id_obj.dc_id
+    own_dc_id = await client.storage.dc_id()
+    test_mode = await client.storage.test_mode()
+
+    if dc_id == own_dc_id:
+        auth_key = await client.storage.auth_key()
+    else:
+        auth_key = await Auth(client, dc_id, test_mode).create()
+
+    sessions = []
+    queue = asyncio.Queue()
+    for chunk_index in range(total_chunks):
+        queue.put_nowait(chunk_index)
+
+    downloaded_bytes = 0
+    progress_lock = asyncio.Lock()
+    write_lock = asyncio.Lock()
+
+    try:
+        for _ in range(NUM_SESSIONS):
+            session = Session(client, dc_id, auth_key, test_mode, is_media=True)
+            await session.start()
+            sessions.append(session)
+
+        if dc_id != own_dc_id:
+            exported = await client.invoke(
+                raw.functions.auth.ExportAuthorization(dc_id=dc_id)
+            )
+            for session in sessions:
+                await session.invoke(
+                    raw.functions.auth.ImportAuthorization(
+                        id=exported.id,
+                        bytes=exported.bytes
+                    )
+                )
+
+        async def worker(worker_id):
+            nonlocal downloaded_bytes
+            session = sessions[worker_id % NUM_SESSIONS]
+
+            while True:
+                try:
+                    chunk_index = queue.get_nowait()
+                except asyncio.QueueEmpty:
+                    return
+
+                offset = chunk_index * CHUNK_SIZE
+                wanted = min(CHUNK_SIZE, file_size - offset)
+
+                try:
+                    response = None
+                    for attempt in range(4):
+                        try:
+                            response = await session.invoke(
+                                raw.functions.upload.GetFile(
+                                    location=location,
+                                    offset=offset,
+                                    limit=CHUNK_SIZE
+                                ),
+                                timeout=30,
+                                sleep_threshold=30
+                            )
+                            break
+                        except asyncio.CancelledError:
+                            raise
+                        except Exception:
+                            if attempt == 3:
+                                raise
+                            await asyncio.sleep(0.5 * (attempt + 1))
+
+                    if not isinstance(response, raw.types.upload.File):
+                        raise RuntimeError(f"Unexpected Telegram response: {type(response).__name__}")
+
+                    data = response.bytes[:wanted]
+                    if not data:
+                        raise RuntimeError(f"Empty chunk returned at offset {offset}")
+
+                    # os.pwrite writes directly to the correct offset.
+                    async with write_lock:
+                        await asyncio.to_thread(os.pwrite, fd, data, offset)
+
+                    async with progress_lock:
+                        downloaded_bytes += len(data)
+                        current = downloaded_bytes
+
+                    if progress_callback:
+                        await progress_callback(current, file_size, *progress_args)
+
+                finally:
+                    queue.task_done()
+
+        workers = [asyncio.create_task(worker(i)) for i in range(TOTAL_WORKERS)]
+        await asyncio.gather(*workers)
+
+        if downloaded_bytes != file_size:
+            raise RuntimeError(
+                f"Incomplete download: got {downloaded_bytes} of {file_size} bytes"
+            )
+
+    except Exception:
+        try:
+            os.close(fd)
+        except Exception:
+            pass
+        if os.path.exists(temp_file_path):
+            os.remove(temp_file_path)
+        raise
+    finally:
+        for session in sessions:
+            try:
+                await session.stop()
+            except Exception:
+                pass
+
+    os.close(fd)
+    os.replace(temp_file_path, file_path)
+    return file_path
+
+@bot.on_message(private & (filters.document | filters.audio | filters.video | filters.photo))
 async def handle_file(client, message):
-    """Handle direct file uploads."""
+    account = await destination(message)
+    if not account:
+        return
+    chat_id = message.chat.id
+    if chat_id in active_downloads:
+        await message.reply_text("⚠️ **An active download is already running in this chat.** Please cancel it first or wait for it to finish!")
+        return
+
     media = message.document or message.video or message.audio or message.photo
 
     if hasattr(media, "file_name") and media.file_name:
-        file_name = media.file_name
+        file_name = Path(media.file_name).name or "file"
     else:
         if isinstance(media, list):
             uid = media[-1].file_unique_id
@@ -601,12 +1081,27 @@ async def handle_file(client, message):
             uid = media.file_unique_id
         file_name = f"photo_{uid}.jpg"
 
-    progress_msg = await message.reply_text("⬇️ **Downloading file...**")
+    progress_msg = await message.reply_text("⬇️ **Downloading file...**", reply_markup=cancel_markup)
 
+    active_downloads[chat_id] = asyncio.current_task()
     try:
         with tempfile.TemporaryDirectory() as temp_dir:
-            local_path = await client.download_media(media, temp_dir)
+            initial_size = getattr(media, "file_size", None)
+            initial_client = "Bot Parallel"
+            progress_tracker = ProgressTracker(progress_msg, file_name, initial_size, client_name=initial_client)
             
+            # Bot-only parallel download
+            out_file_path = os.path.join(temp_dir, file_name)
+            progress_tracker.client_name = "Bot Parallel"
+
+            local_path = await parallel_download_media(
+                client,
+                media,
+                out_file_path,
+                progress_callback=telegram_download_progress,
+                progress_args=(progress_tracker,)
+            )
+
             if os.path.isdir(local_path):
                 files = [os.path.join(local_path, f) for f in os.listdir(local_path)]
                 if not files:
@@ -614,9 +1109,10 @@ async def handle_file(client, message):
                 local_path = max(files, key=os.path.getsize)
 
             file_size = os.path.getsize(local_path)
-            progress_tracker = ProgressTracker(progress_msg, file_name, file_size)
+            progress_tracker.total_size = file_size
+            progress_tracker.start_time = time.time()
             
-            drive_link = await upload_to_drive_with_progress(local_path, file_name, progress_tracker)
+            drive_link = await upload_to_drive_with_progress(local_path, file_name, progress_tracker, account)
 
         await progress_msg.edit_text(
             f"✅ **File uploaded successfully!**\n\n"  
@@ -625,20 +1121,65 @@ async def handle_file(client, message):
             f"🎉 **Ready for next upload!**"
         )
 
+    except asyncio.CancelledError:
+        print(f"[cancel] Direct file download in chat {chat_id} cancelled.")
+        try:
+            await progress_msg.edit_text("❌ **Download cancelled by user.**")
+        except Exception:
+            pass
+        raise
     except Exception as e:
         error_msg = f"❌ **Upload failed:** {str(e)}"
         await progress_msg.edit_text(error_msg)
         print(f"[ERROR] Upload failed: {e}")
+    finally:
+        active_downloads.pop(chat_id, None)
 
-# ───────────────────────────── Main (FIXED) ──────────────────────────
+# ───────────────────────────── Health Check Server ───────────────────────
+class HealthCheckHandler(BaseHTTPRequestHandler):
+    def log_message(self, *args):
+        pass  # Never log OAuth query strings.
+
+    def do_GET(self):
+        url = urlsplit(self.path)
+        if url.path in ("/health", "/"):
+            status, content = 200, "OK"
+        elif url.path == "/oauth2/callback":
+            params = parse_qs(url.query)
+            try:
+                code = params.get("code", [""])[0]
+                pin = code and finish_login(params.get("state", [""])[0], code)
+            except Exception as exc:
+                print("Google login failed:", type(exc).__name__)
+                pin = None
+            if pin:
+                status, content = 200, (
+                    "Only continue if you started this login in your own Telegram bot. "
+                    "Send this command to your bot only:\n\n/confirm " + pin)
+            else:
+                status, content = 400, "Login failed or expired. Start again with /login."
+        else:
+            status, content = 404, "Not found"
+        self.send_response(status)
+        self.send_header("Content-Type", "text/plain; charset=utf-8")
+        self.send_header("Cache-Control", "no-store")
+        self.send_header("Referrer-Policy", "no-referrer")
+        self.end_headers()
+        self.wfile.write(content.encode())
+
+
 if __name__ == "__main__":
-    print("[init] Starting Advanced YouTube + Google Drive Bot...")
-    print(f"[init] Target folder: {'My Drive (root)' if not DRIVE_FOLDER_ID else DRIVE_FOLDER_ID}")
+    os.umask(0o077)
+    init_db()
+    print("Google redirect:", REDIRECT if DOMAIN else "Generate a Railway domain and redeploy")
+    server = ThreadingHTTPServer(("0.0.0.0", int(env("PORT", "8080"))), HealthCheckHandler)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
     
     # Ensure FFmpeg is available for 1080p downloads (NO asyncio.run!)
     ensure_ffmpeg()
     
     try:
+        print("[init] Starting bot-only mode...")
         bot.run()
     except KeyboardInterrupt:
         print("\n[init] Bot stopped by user")

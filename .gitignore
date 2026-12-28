@@ -1,0 +1,14 @@
+.env
+.venv/
+.venv311/
+*.session
+*.session-journal
+__pycache__/
+*.pyc
+.env.*
+*.pem
+*.json
+data/
+*.db*
+.DS_Store
+ytdrive-bot.service
