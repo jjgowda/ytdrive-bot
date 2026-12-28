@@ -51,7 +51,6 @@ APP_ID = int(env("APP_ID", "0"))
 API_HASH = env("API_HASH", "")
 BOT_TOKEN = env("BOT_TOKEN", "")
 
-OWNER_ID = int(env("OWNER_ID", "0"))
 DOMAIN = env("RAILWAY_PUBLIC_DOMAIN", "")
 REDIRECT = f"https://{DOMAIN}/oauth2/callback"
 DATA = Path(env("DATA_DIR") or env("RAILWAY_VOLUME_MOUNT_PATH") or "./data")
@@ -64,7 +63,6 @@ TOKEN_URI = "https://oauth2.googleapis.com/token"
 # Validate required credentials
 missing = [k for k, v in {
     "APP_ID": APP_ID,
-    "OWNER_ID": OWNER_ID,
     "API_HASH": API_HASH, 
     "BOT_TOKEN": BOT_TOKEN,
     "GOOGLE_CLIENT_ID": GOOGLE_CLIENT_ID,
@@ -109,19 +107,19 @@ def init_db():
             PRIMARY KEY(owner,email))""")
 
 
-def accounts():
+def accounts(uid):
     with closing(database()) as db:
         return db.execute("SELECT * FROM accounts WHERE owner=? ORDER BY active DESC,email",
-                          (OWNER_ID,)).fetchall()
+                          (uid,)).fetchall()
 
 
-def select_account(email, refresh=None):
+def select_account(uid, email, refresh=None):
     with closing(database()) as db, db:
         if refresh:
             db.execute("""INSERT INTO accounts(owner,email,refresh) VALUES (?,?,?)
                 ON CONFLICT(owner,email) DO UPDATE SET refresh=excluded.refresh""",
-                       (OWNER_ID, email, refresh))
-        db.execute("UPDATE accounts SET active=(email=?) WHERE owner=?", (email, OWNER_ID))
+                       (uid, email, refresh))
+        db.execute("UPDATE accounts SET active=(email=?) WHERE owner=?", (email, uid))
 
 
 def service(creds):
@@ -139,7 +137,7 @@ auth_lock = threading.Lock()
 pending = {}
 
 
-def login_url():
+def login_url(uid):
     flow = Flow.from_client_config({"web": {
         "client_id": GOOGLE_CLIENT_ID, "client_secret": GOOGLE_CLIENT_SECRET,
         "auth_uri": "https://accounts.google.com/o/oauth2/v2/auth",
@@ -147,16 +145,19 @@ def login_url():
     }}, scopes=SCOPES, redirect_uri=REDIRECT, code_verifier=secrets.token_urlsafe(64))
     url, state = flow.authorization_url(access_type="offline", prompt="select_account consent")
     with auth_lock:
-        pending.clear()
-        pending.update(flow=flow, state=state, expires=time.monotonic()+600)
+        for key, entry in list(pending.items()):
+            if entry["uid"] == uid or time.monotonic() >= entry["expires"]:
+                del pending[key]
+        pending[state] = dict(uid=uid, flow=flow, expires=time.monotonic()+600)
     return url
 
 
 def finish_login(state, code):
     with auth_lock:
-        if not state or state != pending.get("state") or time.monotonic() >= pending["expires"]:
+        entry = pending.get(state)
+        if not entry or time.monotonic() >= entry["expires"]:
             return None
-        flow = pending.pop("flow", None)
+        flow = entry.pop("flow", None)
     if not flow:
         return None
     flow.fetch_token(code=code, timeout=20)
@@ -166,9 +167,9 @@ def finish_login(state, code):
     email = service(creds).about().get(fields="user(emailAddress)").execute()["user"]["emailAddress"]
     pin = secrets.token_hex(6)
     with auth_lock:
-        if pending.get("state") != state:
+        if pending.get(state) is not entry or time.monotonic() >= entry["expires"]:
             return None
-        pending.update(pin=pin, email=email, refresh=creds.refresh_token)
+        entry.update(pin=pin, email=email, refresh=creds.refresh_token)
     return pin
 
 # ─────────────────────── Telegram Client ────────────────────────────────
@@ -626,14 +627,29 @@ async def telegram_download_progress(current, total, progress_tracker):
     await progress_tracker.update_telegram_download(current, total)
 
 # ───────────────────── Telegram Handlers ────────────────────────────────
-private = filters.private & filters.user(OWNER_ID)
-owner_callback = filters.user(OWNER_ID) & filters.create(
-    lambda _, client, query: bool(query.message and query.message.chat.id == OWNER_ID))
+private = filters.private & filters.create(
+    lambda _, client, msg: bool(msg.from_user and msg.chat.id == msg.from_user.id))
+owner_callback = filters.create(
+    lambda _, client, query: bool(query.message and query.message.chat.id == query.from_user.id))
 menus = {}
 
 
+def new_menu(uid):
+    for key, (expiry, _) in list(menus.items()):
+        if expiry <= time.monotonic():
+            del menus[key]
+    actions = {}
+    menus[uid] = (time.monotonic() + 900, actions)
+
+    def button(label, *action):
+        key = "drive:" + secrets.token_hex(8)
+        actions[key] = action
+        return InlineKeyboardButton(label, callback_data=key)
+    return button
+
+
 async def destination(message):
-    rows = accounts()
+    rows = accounts(message.from_user.id)
     if rows and rows[0]["active"]:
         return rows[0]
     await message.reply_text("Connect a Google account first with /login.")
@@ -641,7 +657,7 @@ async def destination(message):
 
 @bot.on_message(private & filters.command(["start", "help", "vps"]))
 async def cmd_start(_, message):
-    rows = accounts()
+    rows = accounts(message.from_user.id)
     target = f"{rows[0]['email']} / {rows[0]['label']}" if rows and rows[0]["active"] else "Not connected"
     await message.reply_text(
         f"Upload to: {target}\n\n/login - Add a Google account\n/accounts - Switch accounts"
@@ -655,17 +671,23 @@ async def cmd_login(_, message):
     if not DOMAIN:
         return await message.reply_text("Generate a public domain in Railway and redeploy.")
     await message.reply_text("Open Google in your browser. After approval, send the displayed /confirm command here within 10 minutes.",
-        reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("Sign in with Google", url=login_url())]]))
+        reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("Sign in with Google", url=login_url(message.from_user.id))]]))
 
 
 @bot.on_message(private & filters.command("confirm"))
 async def cmd_confirm(_, message):
     with auth_lock:
-        valid = (len(message.command) == 2 and pending.get("pin") == message.command[1]
-                 and time.monotonic() < pending["expires"])
-        if valid:
-            select_account(pending["email"], pending["refresh"])
-            pending.clear()
+        uid = message.from_user.id
+        valid = False
+        for state, entry in list(pending.items()):
+            if time.monotonic() >= entry["expires"]:
+                del pending[state]
+            elif entry["uid"] == uid and len(message.command) == 2 and entry.get("pin") == message.command[1]:
+                select_account(uid, entry["email"], entry["refresh"])
+                del pending[state]
+                menus.pop(uid, None)
+                valid = True
+                break
     if not valid:
         return await message.reply_text("Invalid or expired confirmation. Try /login again.")
     await cmd_start(_, message)
@@ -673,25 +695,23 @@ async def cmd_confirm(_, message):
 
 @bot.on_message(private & filters.command("logout"))
 async def cmd_logout(_, message):
+    uid = message.from_user.id
     with closing(database()) as db, db:
-        db.execute("DELETE FROM accounts WHERE owner=? AND active=1", (OWNER_ID,))
-    menus.clear()
+        db.execute("DELETE FROM accounts WHERE owner=? AND active=1", (uid,))
+    menus.pop(uid, None)
+    with auth_lock:
+        for state, entry in list(pending.items()):
+            if entry["uid"] == uid:
+                del pending[state]
     await message.reply_text("Disconnected locally. Use /accounts or /login.")
-
-
-# Short opaque keys keep long Drive IDs and pagination tokens out of Telegram callbacks.
-def button(label, *action):
-    key = "drive:" + secrets.token_hex(8)
-    menus[key] = action
-    return InlineKeyboardButton(label, callback_data=key)
 
 
 @bot.on_message(private & filters.command("accounts"))
 async def cmd_accounts(_, message):
-    rows = accounts()
+    rows = accounts(message.from_user.id)
     if not rows:
         return await message.reply_text("Use /login to add an account.")
-    menus.clear()
+    button = new_menu(message.from_user.id)
     buttons = [[button(("* " if r["active"] else "") + r["email"], "account", r["email"])] for r in rows]
     await message.reply_text("Select account (* current)", reply_markup=InlineKeyboardMarkup(buttons))
 
@@ -710,7 +730,7 @@ async def browse(send, account, path, pages=(None,)):
     except Exception as exc:
         print("Folder lookup failed:", type(exc).__name__)
         return await send("Cannot list folders. Check Drive API access and try /login again.")
-    menus.clear()
+    button = new_menu(account["owner"])
     email = account["email"]
     rows = []
     if writable:
@@ -740,24 +760,26 @@ async def cmd_folder(_, message):
 
 @bot.on_callback_query(owner_callback & filters.regex("^drive:"))
 async def drive_action(_, query):
-    action = menus.get(query.data)
-    if not action:
+    uid = query.from_user.id
+    expires, actions = menus.get(uid, (0, {}))
+    action = actions.get(query.data)
+    if not action or time.monotonic() >= expires:
         return await query.answer("Menu expired. Reopen /accounts or /folder.", show_alert=True)
     kind, email, *args = action
-    rows = accounts()
+    rows = accounts(uid)
     if kind != "account" and not (rows and rows[0]["active"] and rows[0]["email"] == email):
         return await query.answer("Account changed. Reopen /folder.", show_alert=True)
-    menus.clear()
+    menus.pop(uid, None)
     await query.answer()
     if kind == "open":
         return await browse(query.message.edit_text, rows[0], *args)
     if kind == "account":
-        select_account(email)
+        select_account(uid, email)
     else:
         with closing(database()) as db, db:
             db.execute("UPDATE accounts SET folder=?,label=? WHERE owner=? AND email=?",
-                       (*args, OWNER_ID, email))
-    row = accounts()[0]
+                       (*args, uid, email))
+    row = accounts(uid)[0]
     await query.message.edit_text(f"Upload to: {row['email']} / {row['label']}\n/folder to change folder.",
                                   parse_mode=ParseMode.DISABLED)
 
@@ -1154,7 +1176,7 @@ class HealthCheckHandler(BaseHTTPRequestHandler):
                 pin = None
             if pin:
                 status, content = 200, (
-                    "Only continue if you started this login in your own Telegram bot. "
+                    "Only continue if you started this login yourself in Telegram. "
                     "Send this command to your bot only:\n\n/confirm " + pin)
             else:
                 status, content = 400, "Login failed or expired. Start again with /login."
