@@ -28,7 +28,7 @@ from contextlib import closing
 from pyrogram.enums import ParseMode
 
 
-from pyrogram import Client, filters
+from pyrogram import Client, filters, idle
 from google.oauth2.credentials import Credentials
 from google_auth_oauthlib.flow import Flow
 from googleapiclient.discovery import build
@@ -186,7 +186,7 @@ bot = Client(
 # Bot-only mode: no user login/session required
 
 # ───────────────────────── Active Downloads Tracking & Cancellation ──────
-from pyrogram.types import InlineKeyboardMarkup, InlineKeyboardButton
+from pyrogram.types import BotCommand, InlineKeyboardMarkup, InlineKeyboardButton
 
 active_downloads = {}  # chat_id -> asyncio.Task
 
@@ -648,30 +648,82 @@ def new_menu(uid):
     return button
 
 
+def nav(label, page="home"):
+    return InlineKeyboardButton(label, callback_data="menu:" + page)
+
+
+def home_row():
+    return [nav("🏠 Main menu")]
+
+
+async def panel(send, text, buttons):
+    return await send(text, parse_mode=ParseMode.DISABLED,
+                      reply_markup=InlineKeyboardMarkup(buttons))
+
+
+async def show_menu(uid, send, page="home"):
+    rows = accounts(uid)
+    current = rows[0] if rows and rows[0]["active"] else None
+    if page == "login":
+        if not DOMAIN:
+            return await panel(send, "Google sign-in is unavailable. The public domain is missing.", [home_row()])
+        return await panel(send, "🔐 Connect Google Drive\n\nOpen Google in your browser and approve access. "
+                           "Return here with the /confirm command shown after sign-in. The link expires in 10 minutes.",
+                           [[InlineKeyboardButton("🔐 Sign in with Google", url=login_url(uid))], home_row()])
+    if page == "accounts":
+        button = new_menu(uid)
+        choices = [[button(("✓  " if r["active"] else "") + r["email"], "account", r["email"])] for r in rows]
+        choices.append([nav("➕ Add account", "login")])
+        if current:
+            choices.append([nav("🔌 Disconnect account", "logout")])
+        return await panel(send, "👥 Google accounts\n\nChoose the account for your next upload.", choices + [home_row()])
+    if page == "logout" and current:
+        button = new_menu(uid)
+        return await panel(send, f"Disconnect {current['email']}?\n\nYour files will stay in Google Drive.",
+                           [[button("🔌 Disconnect", "remove", current["email"]), nav("↩️ Cancel", "accounts")]])
+    if page == "folder" and current:
+        return await browse(send, current, (("root", "My Drive", True),))
+    if page == "help":
+        return await panel(send, "📤 Upload to Drive\n\nSend a file, photo, video or YouTube link in this chat."
+                           "\n\nFor a specific quality:\n/yt 720p <link>\n/ytaudio <link>"
+                           "\n\nChanging accounts or folders only affects new uploads.", [home_row()])
+    if current:
+        text = (f"☁️ Google Drive  ·  🟢 Connected\n\n{current['email']}\n"
+                f"📁  {current['label']}\n\nSend a file or YouTube link to upload here.")
+        buttons = [[nav("📁 Choose folder", "folder"), nav("👤 Accounts", "accounts")],
+                   [nav("➕ Add account", "login"), nav("💡 Upload help", "help")]]
+    else:
+        text = "☁️ Google Drive\n\nChoose an account to start uploading." if rows else (
+            "☁️ Google Drive\n\nConnect your account to save Telegram files and YouTube videos to Drive.")
+        buttons = [[nav("👤 Choose account", "accounts")]] if rows else []
+        buttons += [[nav("🔐 Connect Google Drive", "login")], [nav("💡 Upload help", "help")]]
+    return await panel(send, text, buttons)
+
+
 async def destination(message):
     rows = accounts(message.from_user.id)
     if rows and rows[0]["active"]:
         return rows[0]
-    await message.reply_text("Connect a Google account first with /login.")
+    await show_menu(message.from_user.id, message.reply_text)
 
 
-@bot.on_message(private & filters.command(["start", "help", "vps"]))
+@bot.on_message(private & filters.command(["start", "menu", "vps", "help", "login", "accounts", "folder", "folders", "logout"]))
 async def cmd_start(_, message):
-    rows = accounts(message.from_user.id)
-    target = f"{rows[0]['email']} / {rows[0]['label']}" if rows and rows[0]["active"] else "Not connected"
-    await message.reply_text(
-        f"Upload to: {target}\n\n/login - Add a Google account\n/accounts - Switch accounts"
-        "\n/folder - Choose a destination\n/logout - Remove current account from this bot"
-        "\n\nSend a file or YouTube link to upload.",
-        parse_mode=ParseMode.DISABLED)
+    command = message.command[0].lower()
+    await show_menu(message.from_user.id, message.reply_text, "folder" if command == "folders" else command)
 
 
-@bot.on_message(private & filters.command("login"))
-async def cmd_login(_, message):
-    if not DOMAIN:
-        return await message.reply_text("Generate a public domain in Railway and redeploy.")
-    await message.reply_text("Open Google in your browser. After approval, send the displayed /confirm command here within 10 minutes.",
-        reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("Sign in with Google", url=login_url(message.from_user.id))]]))
+@bot.on_callback_query(owner_callback & filters.regex("^menu:"))
+async def menu_action(_, query):
+    await query.answer()
+    page = query.data.split(":", 1)[1]
+    if page == "receipt":
+        return await show_menu(query.from_user.id, query.message.reply_text)
+    await show_menu(query.from_user.id, query.message.edit_text, page)
+
+
+def uploaded(link):
+    return InlineKeyboardMarkup([[InlineKeyboardButton("🔗 Open in Drive", url=link), nav("🏠 Main menu", "receipt")]])
 
 
 @bot.on_message(private & filters.command("confirm"))
@@ -689,31 +741,19 @@ async def cmd_confirm(_, message):
                 valid = True
                 break
     if not valid:
-        return await message.reply_text("Invalid or expired confirmation. Try /login again.")
-    await cmd_start(_, message)
+        return await panel(message.reply_text, "Confirmation expired or invalid.",
+                           [[nav("Try again", "login")], home_row()])
+    await show_menu(uid, message.reply_text)
 
 
-@bot.on_message(private & filters.command("logout"))
-async def cmd_logout(_, message):
-    uid = message.from_user.id
+def disconnect(uid, email):
     with closing(database()) as db, db:
-        db.execute("DELETE FROM accounts WHERE owner=? AND active=1", (uid,))
+        db.execute("DELETE FROM accounts WHERE owner=? AND email=? AND active=1", (uid, email))
     menus.pop(uid, None)
     with auth_lock:
         for state, entry in list(pending.items()):
             if entry["uid"] == uid:
                 del pending[state]
-    await message.reply_text("Disconnected locally. Use /accounts or /login.")
-
-
-@bot.on_message(private & filters.command("accounts"))
-async def cmd_accounts(_, message):
-    rows = accounts(message.from_user.id)
-    if not rows:
-        return await message.reply_text("Use /login to add an account.")
-    button = new_menu(message.from_user.id)
-    buttons = [[button(("* " if r["active"] else "") + r["email"], "account", r["email"])] for r in rows]
-    await message.reply_text("Select account (* current)", reply_markup=InlineKeyboardMarkup(buttons))
 
 
 def children(account, parent, token):
@@ -729,33 +769,27 @@ async def browse(send, account, path, pages=(None,)):
         result = await asyncio.to_thread(children, account, parent, pages[-1])
     except Exception as exc:
         print("Folder lookup failed:", type(exc).__name__)
-        return await send("Cannot list folders. Check Drive API access and try /login again.")
+        return await panel(send, "Could not load folders. Check your Google Drive access.",
+                           [[nav("Reconnect", "login")], home_row()])
     button = new_menu(account["owner"])
     email = account["email"]
     rows = []
     if writable:
-        rows.append([button("Use this folder", "save", email, parent, label)])
+        rows.append([button("✅ Use this folder", "save", email, parent, label)])
     for item in result.get("files", []):
         folder = (item["id"], item["name"], item["capabilities"]["canAddChildren"])
-        rows.append([button("> " + item["name"][:55], "open", email, path + (folder,), (None,))])
+        rows.append([button("📁 " + item["name"][:55], "open", email, path + (folder,), (None,))])
     nav = []
     if len(path) > 1:
-        nav.append(button("Up", "open", email, path[:-1], (None,)))
+        nav.append(button("⬆️ Up", "open", email, path[:-1], (None,)))
     if len(pages) > 1:
-        nav.append(button("Previous", "open", email, path, pages[:-1]))
+        nav.append(button("⬅️ Previous", "open", email, path, pages[:-1]))
     if result.get("nextPageToken"):
-        nav.append(button("Next", "open", email, path, pages + (result["nextPageToken"],)))
+        nav.append(button("Next ➡️", "open", email, path, pages + (result["nextPageToken"],)))
     if nav:
         rows.append(nav)
-    await send(email + "\n" + " / ".join(p[1] for p in path)[-1500:],
-               parse_mode=ParseMode.DISABLED, reply_markup=InlineKeyboardMarkup(rows))
-
-
-@bot.on_message(private & filters.command(["folder", "folders"]))
-async def cmd_folder(_, message):
-    account = await destination(message)
-    if account:
-        await browse(message.reply_text, account, (("root", "My Drive", True),))
+    trail = " › ".join(p[1] for p in path)[-1500:]
+    await panel(send, f"Choose folder\n{email}\n\n📁  {trail}", rows + [home_row()])
 
 
 @bot.on_callback_query(owner_callback & filters.regex("^drive:"))
@@ -764,7 +798,8 @@ async def drive_action(_, query):
     expires, actions = menus.get(uid, (0, {}))
     action = actions.get(query.data)
     if not action or time.monotonic() >= expires:
-        return await query.answer("Menu expired. Reopen /accounts or /folder.", show_alert=True)
+        await query.answer("Menu expired. Choose again.")
+        return await show_menu(uid, query.message.edit_text)
     kind, email, *args = action
     rows = accounts(uid)
     if kind != "account" and not (rows and rows[0]["active"] and rows[0]["email"] == email):
@@ -775,13 +810,13 @@ async def drive_action(_, query):
         return await browse(query.message.edit_text, rows[0], *args)
     if kind == "account":
         select_account(uid, email)
-    else:
+    elif kind == "remove":
+        disconnect(uid, email)
+    elif kind == "save":
         with closing(database()) as db, db:
             db.execute("UPDATE accounts SET folder=?,label=? WHERE owner=? AND email=?",
                        (*args, uid, email))
-    row = accounts(uid)[0]
-    await query.message.edit_text(f"Upload to: {row['email']} / {row['label']}\n/folder to change folder.",
-                                  parse_mode=ParseMode.DISABLED)
+    await show_menu(uid, query.message.edit_text)
 
 
 @bot.on_callback_query(owner_callback & filters.regex("^cancel_download$"))
@@ -813,15 +848,7 @@ async def handle_youtube_url(client, message):
         quality, url = "best", text
     
     if not quality or not is_youtube_url(url):
-        await message.reply_text(
-            "❌ **Invalid URL or Command**\n\n"
-            "**Valid formats:**\n"
-            "• Direct URL: `https://youtube.com/watch?v=xyz123`\n"
-            "• Quality command: `/yt 1080p <URL>`\n"
-            "• Audio only: `/ytaudio <URL>`\n\n"
-            "**Supported qualities:** best, 1080p, 720p, 480p, 360p"
-        )
-        return
+        return await show_menu(message.from_user.id, message.reply_text)
 
     chat_id = message.chat.id
     if chat_id in active_downloads:
@@ -871,14 +898,10 @@ async def handle_youtube_url(client, message):
             # Upload to Google Drive
             drive_link = await upload_to_drive_with_progress(video_path, video_filename, progress_tracker, account)
 
-        # Success message
         await progress_msg.edit_text(
-            f"✅ **YouTube Video Uploaded Successfully!**\n\n"  
-            f"🎬 **Video:** `{video_filename}`\n"
-            f"🎯 **Quality:** {quality.upper()}\n"
-            f"📊 **Available:** {available_qualities}\n"
-            f"🔗 **Google Drive:**\n{drive_link}\n\n"
-            f"🎉 **Ready for next download!**"
+            f"✅ Uploaded  ·  {quality.upper()}\n\n{video_filename}\n\n"
+            f"{account['email']}\n📁 {account['label']}",
+            parse_mode=ParseMode.DISABLED, reply_markup=uploaded(drive_link)
         )
 
     except asyncio.CancelledError:
@@ -1137,10 +1160,8 @@ async def handle_file(client, message):
             drive_link = await upload_to_drive_with_progress(local_path, file_name, progress_tracker, account)
 
         await progress_msg.edit_text(
-            f"✅ **File uploaded successfully!**\n\n"  
-            f"📁 **File:** `{file_name}`\n"
-            f"🔗 **Google Drive:**\n{drive_link}\n\n"
-            f"🎉 **Ready for next upload!**"
+            f"✅ Uploaded\n\n{file_name}\n\n{account['email']}\n📁 {account['label']}",
+            parse_mode=ParseMode.DISABLED, reply_markup=uploaded(drive_link)
         )
 
     except asyncio.CancelledError:
@@ -1190,6 +1211,21 @@ class HealthCheckHandler(BaseHTTPRequestHandler):
         self.wfile.write(content.encode())
 
 
+async def run_bot():
+    async with bot:
+        try:
+            await bot.set_bot_commands([
+                BotCommand("menu", "🏠 Open Google Drive menu"),
+                BotCommand("folder", "📁 Choose upload folder"),
+                BotCommand("accounts", "👤 Switch or disconnect accounts"),
+                BotCommand("login", "➕ Connect another Google account"),
+                BotCommand("help", "💡 Upload files and YouTube videos"),
+            ])
+        except Exception as exc:
+            print("Telegram command menu unavailable:", type(exc).__name__)
+        await idle()
+
+
 if __name__ == "__main__":
     os.umask(0o077)
     init_db()
@@ -1202,7 +1238,7 @@ if __name__ == "__main__":
     
     try:
         print("[init] Starting bot-only mode...")
-        bot.run()
+        bot.run(run_bot())
     except KeyboardInterrupt:
         print("\n[init] Bot stopped by user")
     except Exception as e:
