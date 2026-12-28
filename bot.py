@@ -33,6 +33,7 @@ from google.oauth2.credentials import Credentials
 from google_auth_oauthlib.flow import Flow
 from googleapiclient.discovery import build
 from googleapiclient.http import MediaFileUpload
+from googleapiclient.errors import HttpError
 import yt_dlp
 
 # ───────────────────────────── CONFIG / ENV ─────────────────────────────
@@ -557,7 +558,68 @@ class YouTubeDownloader:
             pass
 
 # ───────────────────── Helper: Upload to Drive ──────────────────────────
-async def upload_to_drive_with_progress(local_path, remote_name, progress_tracker, account):
+MIB = 1024 * 1024
+MAX_SESSIONS = max(1, min(8, int(env("TG_SESSIONS", "8"))))
+DRIVE_CHUNK = max(1, min(64, int(env("DRIVE_CHUNK_MB", "32")))) * MIB
+transfer_slots = asyncio.Semaphore(max(1, int(env("TRANSFER_SLOTS", "2"))))
+
+
+async def file_operation(fn, *args):
+    # Keep the descriptor open until the worker thread stops using it.
+    task = asyncio.create_task(asyncio.to_thread(fn, *args))
+    try:
+        return await asyncio.shield(task)
+    except asyncio.CancelledError:
+        await asyncio.gather(task, return_exceptions=True)
+        raise
+
+
+class Transfer:
+    def __init__(self, size, tracker):
+        self.size = size
+        self.tracker = tracker
+        self.ready = asyncio.Condition()
+        self.blocks = {}
+        self.prefix = self.received = self.sent = 0
+        self.started = self.last = time.monotonic()
+        self.upload_started = None
+
+    async def complete(self, offset, length):
+        async with self.ready:
+            self.received += length
+            self.blocks[offset] = length
+            # Only a contiguous prefix is safe to read from the preallocated file.
+            while self.prefix in self.blocks:
+                self.prefix += self.blocks.pop(self.prefix)
+            self.ready.notify_all()
+        await self.report()
+
+    async def wait_for_chunk(self):
+        target = min(self.size, self.sent + DRIVE_CHUNK)
+        async with self.ready:
+            await self.ready.wait_for(lambda: self.prefix >= target)
+        if self.upload_started is None:
+            self.upload_started = time.monotonic()
+
+    async def report(self):
+        now = time.monotonic()
+        if now - self.last < 3:
+            return
+        self.last = now
+        t = self.tracker
+        down = t.format_speed(self.received / (now - self.started)) if self.received < self.size else "Done"
+        up = t.format_speed(self.sent / (now - self.upload_started)) if self.sent else "Buffering"
+        try:
+            await t.progress_msg.edit_text(
+                f"📦 {t.file_name}  ·  {t.format_size(self.size)}\n\n"
+                f"⬇️ Telegram  {self.received/self.size:.1%}  ·  {down}\n"
+                f"⬆️ Drive  {self.sent/self.size:.1%}  ·  {up}",
+                parse_mode=ParseMode.DISABLED, reply_markup=cancel_markup)
+        except Exception:
+            pass
+
+
+async def upload_to_drive_with_progress(local_path, remote_name, progress_tracker, account, pipe=None):
     """Upload a local file to Google Drive with progress tracking."""
     drive = await asyncio.to_thread(account_drive, account)
     mime_type = mimetypes.guess_type(remote_name)[0] or "application/octet-stream"
@@ -566,7 +628,7 @@ async def upload_to_drive_with_progress(local_path, remote_name, progress_tracke
     progress_tracker.total_size = file_size
     progress_tracker.start_time = time.time()
     
-    media = MediaFileUpload(local_path, mimetype=mime_type, chunksize=5 * 1024 * 1024, resumable=True)
+    media = MediaFileUpload(local_path, mimetype=mime_type, chunksize=DRIVE_CHUNK, resumable=True)
     
     body = {"name": remote_name, "parents": [account["folder"]]}
     
@@ -575,18 +637,32 @@ async def upload_to_drive_with_progress(local_path, remote_name, progress_tracke
         request = drive.files().create(body=body, media_body=media, fields="id, webViewLink")
         
         while response is None:
-            # Run blocking next_chunk in background executor thread
-            status, response = await asyncio.to_thread(request.next_chunk)
-            
+            if pipe:
+                await pipe.wait_for_chunk()
+            for attempt in range(4):
+                try:
+                    status, response = await file_operation(request.next_chunk)
+                    break
+                except (HttpError, OSError) as exc:
+                    if attempt == 3 or (isinstance(exc, HttpError) and exc.resp.status not in (429, 500, 502, 503, 504)):
+                        raise
+                    # A resumed request can start partway through the previous
+                    # block and read ahead into the next one.
+                    if pipe:
+                        async with pipe.ready:
+                            await pipe.ready.wait_for(lambda: pipe.prefix == pipe.size)
+                    await asyncio.sleep(2**attempt)
             if status:
-                uploaded_bytes = int(status.resumable_progress)
-                await progress_tracker.update_upload(uploaded_bytes)
+                if pipe:
+                    pipe.sent = int(status.resumable_progress)
+                    await pipe.report()
+                else:
+                    await progress_tracker.update_upload(int(status.resumable_progress))
         
         return response["webViewLink"]
         
-    except Exception as e:
-        print(f"[ERROR] Drive upload failed: {e}")
-        raise
+    finally:
+        media.stream().close()
 
 # ───────────────────── URL Detection ────────────────────────────────────
 def is_youtube_url(url):
@@ -918,13 +994,9 @@ async def handle_youtube_url(client, message):
     finally:
         active_downloads.pop(chat_id, None)
 
-import math
-
-async def parallel_download_media(client, message_media, file_path, progress_callback=None, progress_args=()):
-    """
-    Bot-only parallel MTProto downloader.
-    Uses independent media sessions and direct offset writes.
-    """
+async def parallel_download_media(client, message_media, file_path, tracker, account):
+    """Download Telegram media and return its completed Drive link."""
+    from pyrogram.errors import FloodWait
     from pyrogram.file_id import FileId, FileType
     from pyrogram import raw
     from pyrogram.session import Session, Auth
@@ -932,13 +1004,13 @@ async def parallel_download_media(client, message_media, file_path, progress_cal
     file_size = int(getattr(message_media, "file_size", 0) or 0)
 
     # Small files do not benefit from session setup overhead.
-    if file_size == 0 or file_size < 8 * 1024 * 1024:
-        return await client.download_media(
-            message_media,
-            file_name=file_path,
-            progress=progress_callback,
-            progress_args=progress_args
-        )
+    if file_size < 8 * MIB:
+        path = await client.download_media(
+            message_media, file_name=file_path, progress=telegram_download_progress,
+            progress_args=(tracker,))
+        if not path or not os.path.isfile(path) or (file_size and os.path.getsize(path) != file_size):
+            raise RuntimeError("Incomplete Telegram file")
+        return await upload_to_drive_with_progress(path, tracker.file_name, tracker, account)
 
     file_id_obj = FileId.decode(message_media.file_id)
     file_type = file_id_obj.file_type
@@ -973,137 +1045,71 @@ async def parallel_download_media(client, message_media, file_path, progress_cal
             thumb_size=file_id_obj.thumbnail_size
         )
 
-    # Conservative defaults: enough parallelism to improve throughput without
-    # creating dozens of tiny requests or unstable session contention.
-    CHUNK_SIZE = 512 * 1024
-    NUM_SESSIONS = 4
-    WORKERS_PER_SESSION = 2
-    TOTAL_WORKERS = NUM_SESSIONS * WORKERS_PER_SESSION
-
-    total_chunks = math.ceil(file_size / CHUNK_SIZE)
-    temp_file_path = file_path + ".part"
-    os.makedirs(os.path.dirname(file_path) or ".", exist_ok=True)
-
-    fd = os.open(temp_file_path, os.O_RDWR | os.O_CREAT | os.O_TRUNC, 0o644)
-    os.ftruncate(fd, file_size)
-
     dc_id = file_id_obj.dc_id
-    own_dc_id = await client.storage.dc_id()
+    own_dc = await client.storage.dc_id()
     test_mode = await client.storage.test_mode()
+    key = (await client.storage.auth_key() if dc_id == own_dc
+           else await Auth(client, dc_id, test_mode).create())
+    count = min(MAX_SESSIONS, (file_size + 16*MIB - 1) // (16*MIB))
+    sessions = [Session(client, dc_id, key, test_mode, is_media=True) for _ in range(count)]
+    pipe = Transfer(file_size, tracker)
+    offsets = iter(range(0, file_size, MIB))
+    resume_at = 0.0
 
-    if dc_id == own_dc_id:
-        auth_key = await client.storage.auth_key()
-    else:
-        auth_key = await Auth(client, dc_id, test_mode).create()
-
-    sessions = []
-    queue = asyncio.Queue()
-    for chunk_index in range(total_chunks):
-        queue.put_nowait(chunk_index)
-
-    downloaded_bytes = 0
-    progress_lock = asyncio.Lock()
-    write_lock = asyncio.Lock()
+    async def download(session, fd):
+        nonlocal resume_at
+        for offset in offsets:
+            for attempt in range(5):
+                while resume_at > time.monotonic():
+                    await asyncio.sleep(resume_at - time.monotonic())
+                try:
+                    response = await session.invoke(raw.functions.upload.GetFile(
+                        location=location, offset=offset, limit=MIB), timeout=30, sleep_threshold=0)
+                    if not isinstance(response, raw.types.upload.File):
+                        raise RuntimeError("Unexpected Telegram file response")
+                    data = response.bytes
+                    if len(data) != min(MIB, file_size - offset):
+                        raise IOError("Short Telegram chunk")
+                    break
+                except FloodWait as exc:
+                    if attempt == 4:
+                        raise
+                    resume_at = max(resume_at, time.monotonic() + exc.value)
+                except Exception:
+                    if attempt == 4:
+                        raise
+                    await asyncio.sleep(0.5 * 2**attempt)
+            written = await file_operation(os.pwrite, fd, data, offset)
+            if written != len(data):
+                raise IOError("Short disk write")
+            await pipe.complete(offset, written)
 
     try:
-        for _ in range(NUM_SESSIONS):
-            session = Session(client, dc_id, auth_key, test_mode, is_media=True)
-            await session.start()
-            sessions.append(session)
-
-        if dc_id != own_dc_id:
-            exported = await client.invoke(
-                raw.functions.auth.ExportAuthorization(dc_id=dc_id)
-            )
-            for session in sessions:
-                await session.invoke(
-                    raw.functions.auth.ImportAuthorization(
-                        id=exported.id,
-                        bytes=exported.bytes
-                    )
-                )
-
-        async def worker(worker_id):
-            nonlocal downloaded_bytes
-            session = sessions[worker_id % NUM_SESSIONS]
-
-            while True:
-                try:
-                    chunk_index = queue.get_nowait()
-                except asyncio.QueueEmpty:
-                    return
-
-                offset = chunk_index * CHUNK_SIZE
-                wanted = min(CHUNK_SIZE, file_size - offset)
-
-                try:
-                    response = None
-                    for attempt in range(4):
-                        try:
-                            response = await session.invoke(
-                                raw.functions.upload.GetFile(
-                                    location=location,
-                                    offset=offset,
-                                    limit=CHUNK_SIZE
-                                ),
-                                timeout=30,
-                                sleep_threshold=30
-                            )
-                            break
-                        except asyncio.CancelledError:
-                            raise
-                        except Exception:
-                            if attempt == 3:
-                                raise
-                            await asyncio.sleep(0.5 * (attempt + 1))
-
-                    if not isinstance(response, raw.types.upload.File):
-                        raise RuntimeError(f"Unexpected Telegram response: {type(response).__name__}")
-
-                    data = response.bytes[:wanted]
-                    if not data:
-                        raise RuntimeError(f"Empty chunk returned at offset {offset}")
-
-                    # os.pwrite writes directly to the correct offset.
-                    async with write_lock:
-                        await asyncio.to_thread(os.pwrite, fd, data, offset)
-
-                    async with progress_lock:
-                        downloaded_bytes += len(data)
-                        current = downloaded_bytes
-
-                    if progress_callback:
-                        await progress_callback(current, file_size, *progress_args)
-
-                finally:
-                    queue.task_done()
-
-        workers = [asyncio.create_task(worker(i)) for i in range(TOTAL_WORKERS)]
-        await asyncio.gather(*workers)
-
-        if downloaded_bytes != file_size:
-            raise RuntimeError(
-                f"Incomplete download: got {downloaded_bytes} of {file_size} bytes"
-            )
-
-    except Exception:
-        try:
-            os.close(fd)
-        except Exception:
-            pass
-        if os.path.exists(temp_file_path):
-            os.remove(temp_file_path)
-        raise
-    finally:
-        for session in sessions:
+        starts = await asyncio.gather(*(asyncio.wait_for(s.start(), 20) for s in sessions),
+                                      return_exceptions=True)
+        ready = [s for s, result in zip(sessions, starts) if not isinstance(result, BaseException)]
+        if not ready:
+            raise RuntimeError("No Telegram media sessions available") from starts[0]
+        if dc_id != own_dc:
+            # All media sessions share this DC's authorization key.
+            exported = await client.invoke(raw.functions.auth.ExportAuthorization(dc_id=dc_id))
+            await ready[0].invoke(raw.functions.auth.ImportAuthorization(
+                id=exported.id, bytes=exported.bytes))
+        with open(file_path, "w+b") as out:
+            out.truncate(file_size)
+            workers = [asyncio.create_task(download(s, out.fileno())) for s in ready for _ in range(2)]
+            uploader = asyncio.create_task(upload_to_drive_with_progress(
+                file_path, tracker.file_name, tracker, account, pipe))
+            workers.append(uploader)
             try:
-                await session.stop()
-            except Exception:
-                pass
-
-    os.close(fd)
-    os.replace(temp_file_path, file_path)
-    return file_path
+                await asyncio.gather(*workers)
+                return uploader.result()
+            finally:
+                for task in workers:
+                    task.cancel()
+                await asyncio.gather(*workers, return_exceptions=True)
+    finally:
+        await asyncio.gather(*(s.stop() for s in sessions), return_exceptions=True)
 
 @bot.on_message(private & (filters.document | filters.audio | filters.video | filters.photo))
 async def handle_file(client, message):
@@ -1135,29 +1141,14 @@ async def handle_file(client, message):
             initial_client = "Bot Parallel"
             progress_tracker = ProgressTracker(progress_msg, file_name, initial_size, client_name=initial_client)
             
-            # Bot-only parallel download
-            out_file_path = os.path.join(temp_dir, file_name)
-            progress_tracker.client_name = "Bot Parallel"
-
-            local_path = await parallel_download_media(
-                client,
-                media,
-                out_file_path,
-                progress_callback=telegram_download_progress,
-                progress_args=(progress_tracker,)
-            )
-
-            if os.path.isdir(local_path):
-                files = [os.path.join(local_path, f) for f in os.listdir(local_path)]
-                if not files:
-                    raise RuntimeError("Downloaded photo directory is empty")
-                local_path = max(files, key=os.path.getsize)
-
-            file_size = os.path.getsize(local_path)
-            progress_tracker.total_size = file_size
-            progress_tracker.start_time = time.time()
-            
-            drive_link = await upload_to_drive_with_progress(local_path, file_name, progress_tracker, account)
+            queued = transfer_slots.locked()
+            if queued:
+                await progress_msg.edit_text("⏳ Waiting for a transfer slot...", reply_markup=cancel_markup)
+            async with transfer_slots:
+                if queued:
+                    await progress_msg.edit_text("⬇️ Downloading file...", reply_markup=cancel_markup)
+                drive_link = await parallel_download_media(
+                    client, media, os.path.join(temp_dir, "payload"), progress_tracker, account)
 
         await progress_msg.edit_text(
             f"✅ Uploaded\n\n{file_name}\n\n{account['email']}\n📁 {account['label']}",

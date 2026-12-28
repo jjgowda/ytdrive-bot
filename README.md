@@ -1,5 +1,17 @@
 # Public Telegram to Google Drive bot on Railway
 
+Telegram files of 8 MiB or larger use parallel 1 MiB reads. Drive uploads can
+start once the first contiguous upload block is complete. The full file still
+needs temporary disk space. YouTube downloads finish before uploading.
+
+Optional Railway variables (defaults shown):
+
+- TG_SESSIONS=8: maximum media sessions per file, two workers per session.
+- DRIVE_CHUNK_MB=32: resumable upload block size in MiB (1 to 64).
+- TRANSFER_SLOTS=2: simultaneous direct Telegram file transfers across all users.
+
+Run `python -m unittest -v test_transfer` for offline transfer tests.
+
 1. Upload the extracted files to the root of a GitHub repository. Deploy that repo as one Railway service with one replica. The Dockerfile includes FFmpeg. Do not run another instance with the same bot token.
 2. Mount a Railway volume at /data before logging in. It holds the SQLite account database including refresh tokens. Keep it private. Without the volume, redeploys can erase logins.
 3. Set Railway variables APP_ID and API_HASH from Telegram, BOT_TOKEN from BotFather, and GOOGLE_CLIENT_JSON (the entire web client JSON as a single variable, including the outer braces). Alternatively set GOOGLE_CLIENT_ID and GOOGLE_CLIENT_SECRET instead of the JSON. Never commit secrets.
